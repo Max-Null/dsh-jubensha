@@ -12,7 +12,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-// 这几个 type-only import 拉入 Context 上的服务声明（agents / agentTeams / subagents）。
+// 这几个 type-only import 拉入 Context 上的服务声明（agents / subagents）。
 // 本模块**不**把它们写进 inject：缺哪一样都该只让对应的动作报错，而不是整个插件不加载——
 // 取服务一律走运行时的 ctx.get。
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -20,7 +20,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 // `peerDependencies` 而不是只放 devDependencies：那个包的类型导入一直都在这儿，而值导入要一条
 // 真的 peer 声明。
 import { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SpawnTeammateResult } from '@deepseek-ai/dsh-experimental-agent-team'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { openActorPool } from './actor.ts'
@@ -288,7 +287,7 @@ const confined = new WeakSet<Agent>()
  */
 const awaiting = new Map<string, { readonly seat: string; readonly name: string }>()
 
-/** Team 里主持人固定的名字——`spawn_teammate` 给每个成员的初始说明里就写着它。 */
+/** 子代理树根节点固定的模型可见名字（`send_message` 的收件人）。 */
 const LEAD_NAME = 'lead'
 
 /**
@@ -306,10 +305,11 @@ function teammateName(seat: string): string {
   return `${seat}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`
 }
 
-/** 从一次调用的原始入参里取 `target`；取不到就由调用方当作「没有有效对象」。 */
+/** 从一次调用的原始入参里取收件人；取不到就由调用方当作「没有有效对象」。 */
 function readTarget(raw: unknown): string | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined
-  const target = (raw as Record<string, unknown>)['target']
+  const args = raw as Record<string, unknown>
+  const target = args['agent'] ?? args['target']
   return typeof target === 'string' ? target : undefined
 }
 
@@ -367,17 +367,18 @@ async function deliver(
  * @param seat - 座位 id。
  * @returns 那个位子上有人为 `true`。
  */
-function seatedInRoster(ctx: Context, sessionId: string, seat: string): boolean {
-  const teams = ctx.get('agentTeams')
-  const agents = ctx.get('agents')
-  if (teams === undefined || agents === undefined) return false
-  const lead = agents.get(SessionId(sessionId))
-  if (lead === undefined) return false
+async function seatedInRoster(ctx: Context, sessionId: string, seat: string): Promise<boolean> {
+  const subagents = ctx.get('subagents')
+  if (subagents === undefined) return false
   try {
-    return teams.listMembers(lead).some(member => member.role === 'teammate'
-      && (member.name.split('-')[0] ?? '') === seat)
+    const entries = await subagents.listDescendants(SessionId(sessionId))
+    return entries.some((entry) => {
+      if (entry.kind !== 'child') return false
+      const name = entry.path?.split('/').pop() ?? ''
+      return name.split('-')[0] === seat
+    })
   } catch {
-    // 名册读不到就当没有——那总比把一个正在说话的人报成「还没上桌」轻。
+    // 目录读不到就当没有——那总比把一个正在说话的人报成「还没上桌」轻。
     return false
   }
 }
@@ -456,31 +457,30 @@ function confine(agent: Agent, seat: string): void {
  * @param sessionId - 领队会话 id。
  * @returns 每位 AI 玩家的状态；读不到就给空数组。
  */
-function tableOf(ctx: Context, sessionId: string): RoomTableRow[] {
-  const teams = ctx.get('agentTeams')
-  const agents = ctx.get('agents')
-  if (teams === undefined || agents === undefined) return []
-  const lead = agents.get(SessionId(sessionId))
-  if (lead === undefined) return []
-  const rows: RoomTableRow[] = []
-  // **按座位去重。** 名册是「成员」的清单，而同一个座位可能有过不止一条——实测一次真局里
-  // p1/p2/p3 各出现了两遍（`listMembers` 按创建顺序给，所以后一条是后来那一位）。
+async function tableOf(ctx: Context, sessionId: string): Promise<RoomTableRow[]> {
+  const subagents = ctx.get('subagents')
+  if (subagents === undefined) return []
+  let entries
+  try {
+    entries = await subagents.listDescendants(SessionId(sessionId))
+  } catch {
+    return []
+  }
+  // **按座位去重。** 目录是「后代」的清单，而同一个座位可能有过不止一条。
   // 一个座位在房间里只该占一行。
   const bySeat = new Map<string, RoomTableRow>()
-  for (const member of teams.listMembers(lead)) {
-    if (member.role !== 'teammate') continue
-    // `TeamMemberView.status` 一个字段就够做这件事：`running` 是在生成、`inactive` 是在桌上
-    // 但没在跑、另外两个是上桌的过程与结果。（`phase` 是**另一个**接口 `TeamMemberProjection`
-    // 上的，那是持久生命周期——两处别混。）
-    const seat = member.name.split('-')[0] ?? member.name
+  for (const entry of entries) {
+    if (entry.kind !== 'child') continue
+    const name = entry.path?.split('/').pop()
+    if (name === undefined || name === '') continue
+    const seat = name.split('-')[0] ?? name
     bySeat.set(seat, {
       seat,
-      running: member.status === 'running',
-      phase: member.status === 'provisioning' || member.status === 'failed' ? member.status : 'active',
+      running: entry.activity === 'running',
+      phase: 'active',
     })
   }
-  rows.push(...bySeat.values())
-  return rows
+  return [...bySeat.values()]
 }
 
 /**
@@ -491,14 +491,15 @@ function tableOf(ctx: Context, sessionId: string): RoomTableRow[] {
  */
 function confineMember(
   ctx: Context,
-  member: SpawnTeammateResult['member'],
+  childId: SessionId,
+  name: string,
   seat: string,
 ): void {
   const agents = ctx.get('agents')
   if (agents === undefined) throw new Error(`这个部署里没有 agent 注册表，${PLAYER_TOOL} 收不了口。`)
-  const agent = agents.get(member.id)
+  const agent = agents.get(childId)
   if (agent === undefined) {
-    throw new Error(`玩家 agent（${member.name}）不在注册表里，收窄没做成——先别让它上桌。`)
+    throw new Error(`玩家 agent（${name}）不在注册表里，收窄没做成——先别让它上桌。`)
   }
   confine(agent, seat)
 }
@@ -920,7 +921,7 @@ export function apply(ctx: Context): void {
       //
       // **没开局就不算**：局面在内存里，而 teammate 是持久的——重启之后会出现「这一局没了、
       // 而那三位还在名册里」，那时候把状态摆出来只会让人以为局还开着。
-      table: game === undefined ? [] : tableOf(ctx, sessionId),
+      table: game === undefined ? [] : await tableOf(ctx, sessionId),
       // 「主持人正在准备」——只在没局时有意义（有局了它一定是过期的残留）。
       preparing: game === undefined && isPreparing(sessionId),
       // 每次打开面板扫一次目录：频率低，而缓存要处理「用户刚加了一个本子」这种失效，
@@ -1590,18 +1591,16 @@ export function apply(ctx: Context): void {
           if (sitting !== undefined) throw new Error(`座位 "${seat}" 上已经有人了（${sitting.name}）；先 unseat 再 spawn。`)
           const dm = exec.agent
           if (dm === undefined) throw new Error(`${PLAYER_TOOL} 需要一个调用它的 agent。`)
-          const teams = ctx.get('agentTeams')
-          if (teams === undefined) {
-            throw new Error(`这个部署里没有 agent-team 服务，${PLAYER_TOOL} 用不了——需要 @deepseek-ai/dsh-experimental-agent-team 与 agent-team-profile。`)
-          }
+          const subagents = requireSubagents(ctx)
           // 先把判据挂上、再建人：这样 `agent/created` 一到就认得出这是谁，收窄能赶在
-          // 它的第一个请求之前——而 spawnTeammate 返回后再收是赶不上的（实测输过）。
+          // 它的第一个请求之前——而 startActivation 返回后再收是赶不上的（实测输过）。
           awaiting.set(dm.id, { seat, name: playerName })
           try {
-            const spawned = await teams.spawnTeammate(dm, {
-              // 座位号 + 自带唯一性的后缀；中文角色名走 description，那才是 label。
+            const spawned = await subagents.startActivation({
+              provider: 'spawn',
+              // 座位号 + 自带唯一性的后缀；中文角色名走 label，那才是显示用的那个。
               name: teammateName(seat),
-              description: `玩家 ${playerName}（${seat}）`,
+              label: `玩家 ${playerName}（${seat}）`,
               prompt: [{ type: 'text', text: playerBrief({
                 seat,
                 name: playerName,
@@ -1614,13 +1613,16 @@ export function apply(ctx: Context): void {
                   },
                 }),
               }) }],
-              context: 'fresh',
-              provider: 'spawn',
+              parent: dm,
               signal: exec.signal,
+              delivery: 'caller',
+            })
+            void spawned.result.catch((error: unknown) => {
+              console.warn(`[jubensha] 玩家 ${seat} 的子代理运行失败：${error instanceof Error ? error.message : String(error)}`)
             })
             // 兜底：万一 agent/created 没赶上（或没触发），这里再收一次，`confine` 自己去重。
-            confineMember(ctx, spawned.member, seat)
-            players.seat({ seat, name: playerName, childId: spawned.member.id, dmId: dm.id })
+            confineMember(ctx, spawned.childId, spawned.name, seat)
+            players.seat({ seat, name: playerName, childId: spawned.childId, dmId: dm.id })
           } finally {
             awaiting.delete(dm.id)
           }
@@ -1691,6 +1693,14 @@ export function apply(ctx: Context): void {
         case 'list':
           break
       }
+      const notSeated: string[] = []
+      if (game !== undefined) {
+        for (const seat of game.seats) {
+          if (seat === game.humanSeat) continue
+          if (players.list().some(one => one.seat === seat)) continue
+          if (!await seatedInRoster(ctx, session, seat)) notSeated.push(seat)
+        }
+      }
       return {
         players: players.list().map(player => ({ seat: player.seat, name: player.name })),
         // **真人位要单独说出来。** `players` 是「已经 spawn 的 AI 玩家」，而真人从来不在里面
@@ -1708,14 +1718,12 @@ export function apply(ctx: Context): void {
           // 这是同一个 gap 的第五次（前四次：DM 自己把局跑完、头像成灰块、自述页写「还没上桌」、
           // 问话页「还没出过声」）。前四次我都在**读者**那里补一句；这一次修在**数据**上。
           //
-          // **第六次（2026-10-08，截 README 的图时看见的）**：`players` 是**内存**登记，而 Team
-          // 名册是**持久**的——重启之后名册里的人还在桌上说话，而 `players` 空了，于是
+          // **第六次（2026-10-08，截 README 的图时看见的）**：`players` 是**内存**登记，而子代理
+          // 目录是**持久**的——重启之后目录里的人还在桌上说话，而 `players` 空了，于是
           // `notSeated` 把他们全报成「还没上桌」。房间页那三行「沈曼卿 还没上桌」与中栏里
-          // 沈曼卿正在说话的那两屏并排放着，自相矛盾。**判据得同时看名册**——那才是「这个位子
-          // 上有没有人」的事实来源。
-          notSeated: game.seats.filter(seat => seat !== game.humanSeat
-            && !seatedInRoster(ctx, session, seat)
-            && !players.list().some(one => one.seat === seat)),
+          // 沈曼卿正在说话的那两屏并排放着，自相矛盾。**判据得同时看目录**——那才是「这个位子
+          // 上有没有人」的事实来源。`notSeated` 在返回对象之前算。
+          notSeated,
         }),        ...delivered !== undefined ? { delivered } : {},
       }
     },
